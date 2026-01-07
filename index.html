@@ -46,7 +46,6 @@
             width: 100%;
             height: 100%;
             object-fit: cover;
-            transform: scaleX(-1); /* Mirror for better UX */
         }
         
         #overlay-canvas {
@@ -192,9 +191,10 @@
         <canvas id="overlay-canvas"></canvas>
     </div>
     
-    <div id="controls">
+        <div id="controls">
         <div class="button-group">
             <button id="camera-btn" class="primary">📷 Open Camera</button>
+            <button id="flip-camera-btn" class="hidden" disabled>🔄 Flip Camera</button>
             <button id="scan-btn" disabled>🔍 Start Scanning</button>
         </div>
         <div id="session-controls" class="hidden">
@@ -237,6 +237,8 @@
         let sessionNotes = []; // Record all notes played in this session
         let noteSequence = []; // Sequence of notes for saving
         let useTouchInput = false; // Use direct touch instead of hand tracking
+        let currentFacingMode = 'user'; // Start with front camera, then allow switching
+        const flipCameraBtn = document.getElementById('flip-camera-btn');
         
         // Note mapping - map detected leaf regions to notes (using existing tone system)
         const noteRange = { min: 48, max: 84 }; // C3 to C6
@@ -279,7 +281,7 @@
                 // Request camera with constraints optimized for mobile
                 const constraints = {
                     video: {
-                        facingMode: 'environment', // Use back camera
+                        facingMode: currentFacingMode, // Use current facing mode
                         width: { ideal: 1280 },
                         height: { ideal: 720 }
                     }
@@ -287,6 +289,13 @@
                 
                 stream = await navigator.mediaDevices.getUserMedia(constraints);
                 video.srcObject = stream;
+                
+                // Set mirroring based on camera type
+                if (currentFacingMode === 'user') {
+                    video.style.transform = 'scaleX(-1)'; // Mirror front camera
+                } else {
+                    video.style.transform = 'scaleX(1)'; // Don't mirror back camera
+                }
                 
                 // Wait for video to be ready
                 await new Promise((resolve) => {
@@ -303,6 +312,8 @@
                 await initMediaPipe();
                 
                 cameraBtn.disabled = true;
+                flipCameraBtn.classList.remove('hidden');
+                flipCameraBtn.disabled = false;
                 scanBtn.disabled = false;
                 updateStatus('Camera ready. Point at a plant and tap "Start Scanning"');
                 instructionText.textContent = 'Point camera at a plant, then tap "Start Scanning"';
@@ -311,6 +322,75 @@
                 console.error('Camera error:', error);
                 updateStatus('Camera access denied or unavailable');
                 alert('Please allow camera access to use this app');
+            }
+        }
+        
+        // Flip camera between front and back
+        async function flipCamera() {
+            if (!stream) return;
+            
+            try {
+                flipCameraBtn.disabled = true;
+                updateStatus('Switching camera...');
+                
+                // Stop current stream
+                stream.getTracks().forEach(track => track.stop());
+                stream = null;
+                
+                // Stop MediaPipe camera
+                if (camera) {
+                    camera.stop();
+                    camera = null;
+                }
+                
+                // Switch facing mode
+                currentFacingMode = currentFacingMode === 'user' ? 'environment' : 'user';
+                
+                // Request new camera
+                const constraints = {
+                    video: {
+                        facingMode: currentFacingMode,
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 }
+                    }
+                };
+                
+                stream = await navigator.mediaDevices.getUserMedia(constraints);
+                video.srcObject = stream;
+                
+                // Update mirroring
+                if (currentFacingMode === 'user') {
+                    video.style.transform = 'scaleX(-1)';
+                } else {
+                    video.style.transform = 'scaleX(1)';
+                }
+                
+                // Wait for video to be ready
+                await new Promise((resolve) => {
+                    video.onloadedmetadata = () => {
+                        video.play();
+                        resolve();
+                    };
+                });
+                
+                // Restart MediaPipe
+                await initMediaPipe();
+                
+                // Clear previous scan if active
+                if (isScanning) {
+                    leafRegions = [];
+                    activeLeaves.clear();
+                    drawLeafRegions();
+                }
+                
+                flipCameraBtn.disabled = false;
+                const cameraName = currentFacingMode === 'user' ? 'Front' : 'Back';
+                updateStatus(`${cameraName} camera active`);
+                
+            } catch (error) {
+                console.error('Camera flip error:', error);
+                updateStatus('Failed to switch camera');
+                flipCameraBtn.disabled = false;
             }
         }
         
@@ -351,66 +431,138 @@
             }
         }
         
-        // Detect plant regions using color segmentation (simplified)
+        // Detect plant regions using improved color segmentation
         function detectPlantRegions() {
             const tempCanvas = document.createElement('canvas');
             const tempCtx = tempCanvas.getContext('2d');
-            const scale = 0.5; // Scale down for performance
-            tempCanvas.width = (video.videoWidth || 640) * scale;
-            tempCanvas.height = (video.videoHeight || 480) * scale;
+            const scale = 0.4; // Scale down for performance
+            const videoWidth = video.videoWidth || 640;
+            const videoHeight = video.videoHeight || 480;
+            tempCanvas.width = videoWidth * scale;
+            tempCanvas.height = videoHeight * scale;
             
-            // Draw video frame to canvas
-            tempCtx.save();
-            tempCtx.scale(-1, 1); // Mirror
-            tempCtx.drawImage(video, -tempCanvas.width, 0, tempCanvas.width, tempCanvas.height);
-            tempCtx.restore();
+            // Draw video frame to canvas (no mirroring needed as video element handles it)
+            tempCtx.drawImage(video, 0, 0, tempCanvas.width, tempCanvas.height);
             
             const imageData = tempCtx.getImageData(0, 0, tempCanvas.width, tempCanvas.height);
             const data = imageData.data;
             
-            // Grid-based green detection (faster than flood fill)
+            // Improved green detection with multiple strategies
             const greenPoints = [];
-            const gridSize = 20; // Sample every 20 pixels
+            const gridSize = 15; // Sample every 15 pixels for better coverage
+            
+            let totalPixels = 0;
+            let greenPixels = 0;
             
             for (let y = 0; y < tempCanvas.height; y += gridSize) {
                 for (let x = 0; x < tempCanvas.width; x += gridSize) {
+                    totalPixels++;
                     const idx = (y * tempCanvas.width + x) * 4;
                     const r = data[idx];
                     const g = data[idx + 1];
                     const b = data[idx + 2];
                     
-                    // Simple green detection
-                    const isGreen = g > r * 1.3 && g > b * 1.3 && g > 60 && 
-                                    (g - r) > 30 && (g - b) > 30;
+                    // Multiple green detection strategies for better accuracy
+                    // Strategy 1: Simple green dominance
+                    const greenDominance1 = g > r * 1.15 && g > b * 1.15;
+                    const greenMin1 = g > 40;
+                    const greenDiff1 = (g - r) > 20 && (g - b) > 20;
+                    
+                    // Strategy 2: HSL-based green (converted from RGB)
+                    const max = Math.max(r, g, b);
+                    const min = Math.min(r, g, b);
+                    const lightness = (max + min) / 2;
+                    const delta = max - min;
+                    
+                    let hue = 0;
+                    if (delta !== 0) {
+                        if (max === g) {
+                            hue = 60 * (((b - r) / delta) + 2);
+                        }
+                    }
+                    // Green hue is around 120 degrees
+                    const isGreenHue = hue > 60 && hue < 180;
+                    const isValidLightness = lightness > 30 && lightness < 200;
+                    
+                    // Strategy 3: Enhanced green detection for different lighting
+                    const greenDominance2 = g > (r + b) / 2 + 15;
+                    const greenMin2 = g > 35;
+                    
+                    // Combine strategies (more lenient)
+                    const isGreen = (greenDominance1 && greenMin1 && greenDiff1) ||
+                                    (isGreenHue && isValidLightness && delta > 15) ||
+                                    (greenDominance2 && greenMin2);
                     
                     if (isGreen) {
+                        greenPixels++;
                         greenPoints.push({
                             x: x / scale,
                             y: y / scale,
-                            g: g
+                            g: g,
+                            r: r,
+                            b: b
                         });
                     }
                 }
             }
             
-            // Cluster green points into regions using k-means-like approach
-            const regions = clusterPoints(greenPoints, 8); // Max 8 leaves
+            console.log(`Detected ${greenPixels} green pixels out of ${totalPixels} sampled (${(greenPixels/totalPixels*100).toFixed(1)}%)`);
+            
+            // If we found very few green points, try more lenient detection
+            if (greenPoints.length < 10) {
+                console.log('Too few green points, trying more lenient detection...');
+                
+                // Second pass with more lenient criteria
+                for (let y = 0; y < tempCanvas.height; y += gridSize) {
+                    for (let x = 0; x < tempCanvas.width; x += gridSize) {
+                        const idx = (y * tempCanvas.width + x) * 4;
+                        const r = data[idx];
+                        const g = data[idx + 1];
+                        const b = data[idx + 2];
+                        
+                        // Very lenient green detection
+                        const veryLenient = g > r && g > b && g > 30 && (g - r) > 5;
+                        
+                        if (veryLenient) {
+                            // Check if already added
+                            const alreadyAdded = greenPoints.some(p => 
+                                Math.abs(p.x - x/scale) < 10 && Math.abs(p.y - y/scale) < 10
+                            );
+                            if (!alreadyAdded) {
+                                greenPoints.push({
+                                    x: x / scale,
+                                    y: y / scale,
+                                    g: g,
+                                    r: r,
+                                    b: b
+                                });
+                            }
+                        }
+                    }
+                }
+                console.log(`After lenient pass: ${greenPoints.length} green points`);
+            }
+            
+            // Cluster green points into regions
+            const regions = clusterPoints(greenPoints, 12); // Max 12 leaves
+            
+            console.log(`Found ${regions.length} plant regions`);
             
             // Map to screen coordinates and assign notes
             const screenRegions = regions.map((region, index) => {
-                const screenX = (region.centerX / (video.videoWidth || 640)) * window.innerWidth;
-                const screenY = (region.centerY / (video.videoHeight || 480)) * window.innerHeight;
+                const screenX = (region.centerX / videoWidth) * window.innerWidth;
+                const screenY = (region.centerY / videoHeight) * window.innerHeight;
                 
                 const note = Math.floor(
                     MusicMath.map(index, 0, regions.length, noteRange.min, noteRange.max)
                 );
                 
-                const size = 80 + region.points.length * 2; // Size based on point count
+                const size = 70 + region.points.length * 1.5; // Size based on point count
                 
                 return {
                     x: screenX,
                     y: screenY,
-                    size: Math.min(size, 150),
+                    size: Math.min(Math.max(size, 60), 180),
                     note: note,
                     centerX: region.centerX,
                     centerY: region.centerY
@@ -420,12 +572,19 @@
             return screenRegions;
         }
         
-        // Simple clustering of points
+        // Improved clustering of points with adaptive threshold
         function clusterPoints(points, maxClusters) {
             if (points.length === 0) return [];
             
             const clusters = [];
             const used = new Set();
+            
+            // Calculate adaptive cluster threshold based on video size
+            const videoWidth = video.videoWidth || 640;
+            const videoHeight = video.videoHeight || 480;
+            const videoDiagonal = Math.sqrt(videoWidth * videoWidth + videoHeight * videoHeight);
+            const clusterThreshold = videoDiagonal * 0.15; // 15% of diagonal
+            const minClusterSize = Math.max(3, Math.floor(points.length / 20)); // Adaptive min size
             
             points.forEach((point, i) => {
                 if (used.has(i)) return;
@@ -433,22 +592,31 @@
                 const cluster = [point];
                 used.add(i);
                 
-                // Find nearby points
-                points.forEach((otherPoint, j) => {
-                    if (used.has(j)) return;
-                    
-                    const dist = Math.sqrt(
-                        Math.pow(point.x - otherPoint.x, 2) + 
-                        Math.pow(point.y - otherPoint.y, 2)
-                    );
-                    
-                    if (dist < 150) { // Cluster threshold
-                        cluster.push(otherPoint);
-                        used.add(j);
-                    }
-                });
+                // Find nearby points using distance-based clustering
+                let changed = true;
+                while (changed) {
+                    changed = false;
+                    points.forEach((otherPoint, j) => {
+                        if (used.has(j)) return;
+                        
+                        // Check distance to any point in cluster
+                        const inCluster = cluster.some(clusterPoint => {
+                            const dist = Math.sqrt(
+                                Math.pow(clusterPoint.x - otherPoint.x, 2) + 
+                                Math.pow(clusterPoint.y - otherPoint.y, 2)
+                            );
+                            return dist < clusterThreshold;
+                        });
+                        
+                        if (inCluster) {
+                            cluster.push(otherPoint);
+                            used.add(j);
+                            changed = true;
+                        }
+                    });
+                }
                 
-                if (cluster.length >= 5) { // Min cluster size
+                if (cluster.length >= minClusterSize) {
                     const centerX = cluster.reduce((sum, p) => sum + p.x, 0) / cluster.length;
                     const centerY = cluster.reduce((sum, p) => sum + p.y, 0) / cluster.length;
                     
@@ -459,6 +627,9 @@
                     });
                 }
             });
+            
+            // Sort by size (largest first) and take top clusters
+            clusters.sort((a, b) => b.points.length - a.points.length);
             
             return clusters.slice(0, maxClusters);
         }
@@ -546,7 +717,10 @@
                     if (indexTip) {
                         // Convert normalized coordinates to screen coordinates
                         // MediaPipe coordinates are 0-1, with origin at top-left
-                        const screenX = (1 - indexTip.x) * window.innerWidth; // Flip X for mirror effect
+                        // Flip X only for front camera (mirrored)
+                        const screenX = currentFacingMode === 'user' 
+                            ? (1 - indexTip.x) * window.innerWidth  // Flip for front camera
+                            : indexTip.x * window.innerWidth;        // No flip for back camera
                         const screenY = indexTip.y * window.innerHeight;
                         
                         // Draw hand dot
@@ -709,6 +883,7 @@
         
         // Event listeners
         cameraBtn.addEventListener('click', openCamera);
+        flipCameraBtn.addEventListener('click', flipCamera);
         scanBtn.addEventListener('click', startScanning);
         saveBtn.addEventListener('click', saveSession);
         deleteBtn.addEventListener('click', deleteSession);
